@@ -53,8 +53,9 @@ die gesamte REST-API von `orchestration`, also auch für Deployments.
 
 ### Bestehende Installation aktualisieren
 
-1. **Backup erstellen:** `bash scripts/backup.sh`.
-2. **Branch-Stand einspielen** (`git pull` oder neues Deployment-Paket). Betroffene Dateien:
+1. **Backup erstellen:** `bash scripts/backup.sh`. Das Backup läuft noch mit dem alten
+   `backup.sh`: Es enthält kein `documents.tar.gz` und meldet dazu auch nichts.
+2. **Branch-Stand einspielen** (`git pull` oder Dateien per ZIP, siehe unten). Betroffene Dateien:
    `docker-compose.yaml`, `.orchestration/application.yaml`, `.env.example`, `scripts/backup.*`,
    `scripts/restore.*`, `scripts/cluster-wipe.*`.
 3. **`.env` ergänzen (optional):** Wird die `.env` der Umgebung lokal gepflegt und nicht aus dem
@@ -62,11 +63,37 @@ die gesamte REST-API von `orchestration`, also auch für Deployments.
    gelten 25MB / 100MB. In `.env-credentials` ist nichts zu ändern.
 4. **Stack neu starten:** `bash scripts/start.sh`. Compose erstellt wegen des neuen Volumes den
    Container `orchestration` neu; Operate, Tasklist und Zeebe sind dabei kurz nicht erreichbar.
-5. **Prüfen** (siehe nächster Abschnitt).
+5. **Prüfen** (siehe nächster Abschnitt), danach ein zweites Backup. Erst dieses enthält
+   `documents.tar.gz`.
 
 Dokumente, die vor der Umstellung hochgeladen wurden, lagen im In-Memory-Store und sind nach dem
 Neustart nicht mehr vorhanden. Laufende Prozessinstanzen mit solchen Referenzen müssen die Dateien
 erneut erhalten.
+
+#### Installation ohne git (per ZIP eingespielt)
+
+Wurde die Umgebung aus einem Deployment-Paket installiert, kommen die Dateien als ZIP auf den
+Server. Bewährt hat sich (Kundenumgebung, 2026-11-18):
+
+- Zwei ZIPs erzeugen: die geänderten Dateien des Commits (`git archive <commit> -- <dateien>`, ohne
+  `.env`) und dieselben Dateien im Stand davor als Referenz.
+- Auf dem Server vor dem Überschreiben vergleichen, Zeilenenden ignorieren. Vor allem
+  `docker-compose.yaml` und `.orchestration/application.yaml` müssen identisch sein, sonst von
+  Hand zusammenführen:
+
+  ```bash
+  mkdir -p /tmp/ref && unzip -oq /tmp/<referenz>.zip -d /tmp/ref
+  (cd /tmp/ref && find . -type f | sort | while read -r f; do
+    diff -q --strip-trailing-cr "$f" "/opt/camunda/$f" >/dev/null && echo "OK   $f" || echo "DIFF $f"
+  done)
+  ```
+
+- Die Serverdateien vorher sichern (`cp -a --parents … ~/pre-update/`).
+- Als Betriebsbenutzer entpacken, nicht per `sudo`, und `CLAUDE.md` sowie
+  `scripts/build_deployment_package.ps1` ausnehmen (das Paketskript lässt beide ebenfalls weg):
+  `unzip -o <update>.zip -d /opt/camunda -x CLAUDE.md scripts/build_deployment_package.ps1`.
+- Kein pauschales `chmod` über das Installationsverzeichnis: Es macht `.env-credentials`,
+  `connector-secrets.txt` und private Schlüssel lesbar. Nur die Skripte ausführbar setzen.
 
 ## Prüfen nach dem Start
 
@@ -78,7 +105,13 @@ docker volume ls | grep documents
 docker logs orchestration 2>&1 | grep LocalStorageDocumentStore
 # erwartet: Successfully accessed storage path '/usr/local/camunda/documents'
 
-# Abgelegte Dateien (je Dokument eine Datei plus <id>-metadata)
+# Verzeichnis gehört camunda (UID 1001), Gruppe root
+docker exec orchestration ls -ld /usr/local/camunda/documents
+
+# Upload-Limits im Container
+docker exec orchestration printenv | grep '^UPLOAD_'
+
+# Abgelegte Dateien (je Dokument eine Datei mit der ID als Namen plus <id>-metadata)
 docker exec orchestration ls -la /usr/local/camunda/documents
 ```
 
@@ -90,7 +123,11 @@ Fachlicher Test:
 3. In Operate prüfen, dass die Variable eine Dokumentreferenz enthält (`storeId: local`).
 4. `docker compose restart orchestration` ausführen und das Dokument erneut abrufen, z. B. über
    eine Folge-Task mit Dokumentvorschau.
-5. `bash scripts/backup.sh` ausführen und prüfen, dass `documents.tar.gz` im Backup liegt.
+5. `bash scripts/backup.sh` ausführen und prüfen, dass `documents.tar.gz` im Backup liegt
+   (`tar tzvf backups/<ordner>/documents.tar.gz`: Dateien mit Besitzer `1001/root`).
+
+Ein fertiger Testprozess (User Task mit Filepicker, Service Task, User Task mit Dokumentvorschau)
+und ein Test-Worker als Shell-Skript sind im Abschnitt [Testprozess](#testprozess) beschrieben.
 
 ### Berechtigungen
 
@@ -103,56 +140,91 @@ Rechte auf dem Ressourcentyp `DOCUMENT`:
 | `READ` | Abrufen (`GET /v2/documents/{documentId}`, Dokumentvorschau) |
 | `DELETE` | Löschen (`DELETE /v2/documents/{documentId}`) |
 
-Der Benutzer `demo` und die Clients in der Rolle `admin` (`orchestration`, `c8ctl`) dürfen alles.
-Für Fachanwender, den Client `connectors` und eigene Worker-Clients ist das nicht geprüft und
-muss je Umgebung getestet werden.
+Stand der Prüfung (vollständiger Stack 8.10.9, 2026-11-18):
+
+| Wer | Ergebnis |
+|---|---|
+| Benutzer `demo`, Clients der Rolle `admin` (`orchestration`, `c8ctl`) | alle Rechte. Für `orchestration` gemessen: Dokument löschen und Instanzen abbrechen (204) |
+| Client `connectors` | `CREATE`, `READ`, `DELETE` vorhanden (201, 200, 204). Darf außerdem Jobs abholen und abschließen |
+| Benutzer mit der Rolle `NormalUser` aus `add-camunda-user.*` (Camunda-Rolle `readonly-admin`) | darf nur lesen: Prozessstart in Tasklist scheitert mit „Sie verfügen nicht über die erforderlichen Berechtigungen“ |
+| Fachanwender mit einer eigenen Rolle (unten) und ohne `readonly-admin` | Prozess starten, Datei hochladen, Aufgabe abschließen, Dokumentvorschau: alles erfolgreich |
+| Eigene Worker-Clients | je Umgebung prüfen |
+
+#### Rolle für Fachanwender
+
+`readonly-admin` reicht für Fachanwender nicht. In der Admin-UI eine Rolle anlegen (z. B.
+`fachanwender`), ihr diese Autorisierungen geben, die Benutzer zuordnen und ihnen
+`readonly-admin` entziehen:
+
+| Ressourcentyp | Ressourcen-ID | Rechte |
+|---|---|---|
+| Component | `tasklist` | `ACCESS` |
+| Process Definition | `*` oder BPMN-ID | `READ_PROCESS_DEFINITION`, `CREATE_PROCESS_INSTANCE`, `READ_USER_TASK`, `CLAIM_USER_TASK`, `COMPLETE_USER_TASK` |
+| Document | `*` | `CREATE`, `READ` (`DELETE` nur bei Bedarf) |
+
+Mit `READ_USER_TASK` auf `*` sehen die Anwender alle Aufgaben, auch die anderer Benutzer. Wer das
+nicht möchte, begrenzt die Ressourcen-ID auf einzelne Prozesse oder steuert die Aufgaben über
+Kandidatengruppen.
+
+Die Rolle wird in der Admin-UI von Hand angelegt und ist nicht Teil der Konfiguration in
+`.orchestration/application.yaml`. Sie liegt im Zeebe-Zustand und ist über das Backup gesichert.
 
 #### Prüfen mit einem M2M-Client (z. B. Job Worker)
 
-Auf dem Docker-Host, mit Client-ID und Secret des Workers (`HOST` wie in `.env`). Die Befehle
-sind aus der API-Spezifikation abgeleitet und nicht gegen den vollständigen Stack gelaufen.
+Auf dem Docker-Host als Betriebsbenutzer im Projektverzeichnis (nur er darf `.env-credentials`
+lesen). Beispiel mit dem Client `connectors`; für einen eigenen Worker Client-ID und Secret
+ersetzen. Nur die Befehle kopieren, nie die Eingabeaufforderung oder alte Ausgaben mit einfügen.
 
 ```bash
-HOST=camunda.dev.local
-CLIENT_ID=mein-worker
-CLIENT_SECRET=...
+cd /opt/camunda
+HOST=$(grep '^HOST=' .env | cut -d= -f2-)
+API=http://127.0.0.1:8088
+CLIENT_ID=$(grep '^CONNECTORS_CLIENT_ID=' .env-credentials | cut -d= -f2-)
+CLIENT_SECRET=$(grep '^CONNECTORS_CLIENT_SECRET=' .env-credentials | cut -d= -f2-)
 
-# 1. Token holen
+# 1. Token holen (erwartet: mehrere hundert Zeichen; 0 oder 4 = Anmeldung gescheitert)
 TOKEN=$(curl -sk "https://keycloak.$HOST/auth/realms/camunda-platform/protocol/openid-connect/token" \
   -d grant_type=client_credentials -d client_id=$CLIENT_ID -d client_secret=$CLIENT_SECRET \
-  -d audience=orchestration-api | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+  -d audience=orchestration-api | jq -r .access_token)
+echo "Token-Länge: ${#TOKEN}"
 
-# 2. Hochladen (prüft CREATE)
+# 2. Hochladen (prüft CREATE), Referenz merken
 echo test > test.txt
-curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TOKEN" \
-  -F "file=@test.txt" http://127.0.0.1:8088/v2/documents
+REF=$(curl -s -H "Authorization: Bearer $TOKEN" -F "file=@test.txt" $API/v2/documents)
+echo "$REF"
+ID=$(echo "$REF" | jq -r .documentId)
+HASH=$(echo "$REF" | jq -r .contentHash)
 
-# 3. Abrufen (prüft READ), documentId und contentHash aus der Antwort von Schritt 2
-curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TOKEN" \
-  "http://127.0.0.1:8088/v2/documents/<documentId>?contentHash=<contentHash>"
+# 3. Abrufen (prüft READ)
+curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $TOKEN" "$API/v2/documents/$ID?contentHash=$HASH"
+
+# 4. Löschen (prüft DELETE), danach muss der Abruf 404 liefern
+curl -s -w 'HTTP %{http_code}\n' -X DELETE -H "Authorization: Bearer $TOKEN" "$API/v2/documents/$ID"
+rm test.txt
 ```
 
 | Antwort | Bedeutung |
 |---|---|
-| 201 / 200 | Recht vorhanden |
+| 201 / 200 / 204 | Recht vorhanden |
 | 403 | Client ist bekannt, das Recht fehlt |
-| 401 | Token wird nicht akzeptiert (Secret oder Audience falsch), kein Berechtigungsproblem |
-
-Als Gegenprobe eignet sich der Client `c8ctl`, der über die Rolle `admin` alle Rechte hat.
+| 401 | Token wird nicht akzeptiert (Secret oder Audience falsch, oder `.env-credentials` nicht lesbar und das Secret leer), kein Berechtigungsproblem |
+| 400 `Bad Request` (HTML) | URL ungültig, z. B. Platzhalter wie `<documentId>` wörtlich übernommen |
+| 404 `NOT_FOUND` | Dokument existiert nicht (mehr) |
 
 #### Prüfen für Fachanwender
 
-Mit einem normalen Anwender (nicht `demo`) in Tasklist anmelden und in einem Formular mit
-Filepicker eine Datei hochladen. Schlägt der Upload fehl, fehlt `CREATE`. Zeigt die
-Dokumentvorschau in einer Folge-Task nichts an, fehlt `READ`.
+Mit einem Anwender der Fachanwender-Rolle (nicht `demo`, kein Admin) in Tasklist anmelden, den
+Prozess starten und in einem Formular mit Filepicker eine Datei hochladen. Erscheint der Prozess
+nicht oder scheitert der Start, fehlen Rechte auf Process Definition. Schlägt der Upload fehl,
+fehlt `CREATE`. Zeigt die Dokumentvorschau in einer Folge-Task nichts an, fehlt `READ`. Neue
+Rechte wirken nach einer neuen Anmeldung.
 
 #### Nachsehen und vergeben
 
-In der Admin-UI (`https://orchestration.{HOST}/admin`) im Bereich **Authorizations** den
-Ressourcentyp **Document** wählen. Dort steht, welche Benutzer, Clients, Gruppen und Rollen
-welche Rechte haben. Eine fehlende Autorisierung wird an derselben Stelle angelegt: Owner ist der
-Client oder besser eine Rolle, Ressourcen-ID `*`, Rechte `READ` und bei Bedarf `CREATE` und
-`DELETE`. Ein Client kann seine Rechte auch über eine Rolle erhalten.
+In der Admin-UI (`https://orchestration.{HOST}/admin`) im Bereich **Authorizations** zuerst den
+Ressourcentyp in der Liste wählen (z. B. **Document**), danach **Create authorization**. Im Dialog
+selbst ist der Ressourcentyp ausgegraut und übernimmt diese Auswahl. Owner ist der Client oder
+besser eine Rolle. Ein Client kann seine Rechte auch über eine Rolle erhalten.
 
 ## Dokumente im Prozess verwenden
 
@@ -168,14 +240,32 @@ nur einer Datei:
 [{
   "camunda.document.type": "camunda",
   "storeId": "local",
-  "documentId": "c756d65b-…",
-  "contentHash": "109586ca…",
-  "metadata": { "fileName": "angebot.pdf", "contentType": "application/pdf", "size": 48213 }
+  "documentId": "123c3b2e-…",
+  "contentHash": "94f57797…",
+  "metadata": {
+    "contentType": "application/pdf",
+    "fileName": "angebot.pdf",
+    "expiresAt": null,
+    "size": 1707,
+    "processDefinitionId": null,
+    "processInstanceKey": null,
+    "customProperties": { "pickerKey": "files::…" }
+  }
 }]
 ```
 
 Die Variable enthält alles, was zum Abrufen nötig ist. Sie ist die einzige Stelle, an der die
-Zuordnung von Dokument zu Prozessinstanz verlässlich steht.
+Zuordnung von Dokument zu Prozessinstanz verlässlich steht: Bei Uploads über den Filepicker sind
+`processDefinitionId` und `processInstanceKey` in den Metadaten leer.
+
+Beobachtet im vollständigen Stack (2026-11-18):
+
+- `contentHash` ist der SHA-256 des Dateiinhalts. Ein Worker kann die geladene Datei damit prüfen.
+- `contentType` stammt vom Browser und kann leer sein (beobachtet bei einer `.log`-Datei). Worker,
+  die nach dem Typ entscheiden, brauchen einen Rückfall, z. B. über die Endung in `fileName`.
+- `expiresAt` ist `null`: Local Storage kennt keine Ablaufzeit.
+- `customProperties.pickerKey` setzt der Filepicker. Metadaten nach dem Upload nicht ändern, sonst
+  kann die Dokumentvorschau scheitern.
 
 | Aspekt | Verhalten |
 |---|---|
@@ -200,8 +290,10 @@ Der Index beginnt bei 1.
 ### Anzeigen und Herunterladen für Anwender
 
 - **Tasklist:** In einem späteren Formular die Komponente *Document preview* einfügen und als
-  Dokumentreferenz die Variable angeben (`=kundenDokumente`). PDFs und Bilder erscheinen als
-  Vorschau, andere Typen (Excel, Word) mit Dateiname und Download.
+  Dokumentreferenz die Variable angeben (`=kundenDokumente`; im Formular-JSON `"type":
+  "documentPreview"` mit `"dataSource": "=kundenDokumente"`). PDFs und Bilder erscheinen als
+  Vorschau, andere Typen (Excel, Word, Text) mit Dateiname und Download. Für PDF und Text im
+  vollständigen Stack geprüft.
 - **Operate:** Variablen-Tab der Prozessinstanz, dort auch der Filter *Documents*.
 
 ### Connectors
@@ -219,8 +311,18 @@ Modellieren am Template zu prüfen.
 
 ### Eigene Job Worker
 
-Der Worker erhält die Referenz als Variable und holt den Inhalt über die Document-API. Skizze
-mit dem Camunda Java Client (Methodennamen gegen die eingesetzte Client-Version prüfen):
+Der Worker erhält die Referenz als Variable und holt den Inhalt über die Document-API. Ablauf über
+REST (im vollständigen Stack mit dem Client `connectors` geprüft):
+
+| Schritt | Aufruf |
+|---|---|
+| Job abholen | `POST /v2/jobs/activation` mit `{"type":"dokument-verarbeiten","worker":"…","timeout":300000,"maxJobsToActivate":1}`, Antwort `jobs[0].jobKey` und `jobs[0].variables.kundenDokumente` |
+| Datei laden | `GET /v2/documents/{documentId}?contentHash={contentHash}` je Eintrag der Liste |
+| Job abschließen | `POST /v2/jobs/{jobKey}/completion` mit `{"variables":{…}}`, Antwort 204 |
+| Fehler melden | `POST /v2/jobs/{jobKey}/failure` mit `{"retries":0,"errorMessage":"…"}` |
+
+Skizze mit dem Camunda Java Client (nicht geprüft, Methodennamen gegen die eingesetzte
+Client-Version prüfen):
 
 ```java
 @JobWorker(type = "dokument-verarbeiten")
@@ -245,8 +347,9 @@ public Map<String, Object> handle(@Variable List<DocumentReferenceResponse> kund
 
 Basis-URL aus Containern: `http://orchestration:8080`, von außen: `https://orchestration.{HOST}`.
 Nötig ist ein Bearer-Token aus Keycloak für einen M2M-Client mit Berechtigung auf den
-Ressourcentyp `DOCUMENT`. Hochladen und Abrufen sind gegen den Local Store getestet (siehe
-[Verifiziert](#verifiziert)).
+Ressourcentyp `DOCUMENT`. Hochladen, Abrufen und Löschen sind gegen den Local Store getestet
+(siehe [Verifiziert](#verifiziert)). Eine Liste aller Dokumente bietet die API nicht; die IDs
+stehen in den Prozessvariablen.
 
 ### Nicht empfohlen
 
@@ -263,9 +366,37 @@ Ressourcentyp `DOCUMENT`. Hochladen und Abrufen sind gegen den Local Store getes
   und ersetzt dabei das Volume vollständig.
 - Enthält ein älteres Backup kein `documents.tar.gz`, bleibt das vorhandene Volume unverändert und
   das Skript protokolliert eine Warnung.
+- Existiert das Volume beim Backup noch nicht, überspringt `backup.*` es mit einer Warnung.
+  Backups mit einem `backup.*` von vor der Umstellung kennen das Volume gar nicht und melden nichts.
 - `cluster-wipe.*` löscht das Volume zusammen mit den übrigen Datenvolumes.
+- Backups enthalten die Dokumente im Klartext. Der Backup-Ordner gehört entsprechend geschützt.
+- Ein `DELETE` über die API entfernt die Datei nur aus dem Volume, nicht aus vorhandenen Backups.
 
 Details: [`backup-restore.md`](backup-restore.md).
+
+## Testprozess
+
+Für die Abnahme einer Umgebung hat sich dieser Ablauf bewährt (Prozess `dokument-test`):
+
+```
+Start -> [Dokumente hochladen] -> [Dokument verarbeiten] -> [Ergebnis prüfen] -> Ende
+          User Task, Filepicker    Service Task              User Task, Document preview
+          Key kundenDokumente      Job-Typ dokument-verarbeiten
+```
+
+Als Worker genügt für den Test ein Shell-Skript auf dem Docker-Host (curl und jq), das in einer
+Schleife Jobs abholt, alle Dokumente der Liste lädt, den SHA-256 mit `contentHash` vergleicht und
+den Job mit einer Variable `ergebnis` abschließt. Kann ein Dokument nicht geladen werden, meldet es
+den Job als fehlgeschlagen (Incident mit HTTP-Code). Das prüft Rechte und Weg der Referenz, nicht
+den Java-Client. Ausgabe je Job, z. B.:
+
+```
+Job 2251799814208327 übernommen, 1 Dokument(e) in 'kundenDokumente'.
+  1. testdokument-angebot.pdf (application/pdf, 1707 Bytes, Hash stimmt)
+Job 2251799814208327 abgeschlossen (HTTP 204).
+```
+
+Prozess, Formulare und Skript sind nicht Teil des Repositorys.
 
 ## Verifiziert
 
@@ -273,5 +404,20 @@ Lokal mit `camunda/camunda:8.10.7` als Einzelcontainer und derselben `camunda.do
 Multipart-Konfiguration geprüft (2026-11-16): Store wird erkannt, Upload einer 15-MB-Datei
 funktioniert, eine 30-MB-Datei wird mit HTTP 413 abgelehnt, das Dokument ist nach einem
 Container-Neustart abrufbar, und ein tar-Backup/-Restore des Volumes erhält die Besitzrechte
-(`1001:0`). Der Ablauf über Tasklist-Formulare im vollständigen Stack ist damit nicht abgedeckt
-und gehört zum fachlichen Test oben.
+(`1001:0`).
+
+Im vollständigen Stack mit `camunda/camunda:8.10.9` (Kundenumgebung, per ZIP aktualisiert,
+2026-11-18):
+
+- Volume angelegt, Logzeile `LocalStorageDocumentStore - Successfully accessed storage path`,
+  Upload-Limits im Container gesetzt.
+- Client `connectors`: Upload 201, Abruf 200 (auch nach `docker restart orchestration`), Löschen
+  204, danach 404. Job abholen und abschließen über REST.
+- Tasklist: Upload über den Filepicker (Text, Logdatei, PDF), Dokumentvorschau in einer
+  Folge-Task (PDF mit Inhalt, Text mit Download), Test-Worker mit Hash-Prüfung.
+- Fachanwender mit eigener Rolle (siehe [Berechtigungen](#berechtigungen)) ohne `readonly-admin`:
+  Start, Upload, Abschluss und Vorschau erfolgreich. Mit `readonly-admin` allein kein Prozessstart.
+- Backup mit `documents.tar.gz` (Dateien mit Besitzer `1001/root`), `restore.sh --verify` bestanden.
+
+Nicht geprüft: Restore mit Dokumenten im vollständigen Stack, Upload von Excel und Word, Java-Client,
+Feldnamen der Connectors (E-Mail, REST, IDP).
