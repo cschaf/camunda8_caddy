@@ -224,6 +224,7 @@ rm test.txt
 | 403 | Client ist bekannt, das Recht fehlt |
 | 401 | Token wird nicht akzeptiert (Secret oder Audience falsch, oder `.env-credentials` nicht lesbar und das Secret leer), kein Berechtigungsproblem |
 | 400 `Bad Request` (HTML) | URL ungültig, z. B. Platzhalter wie `<documentId>` wörtlich übernommen |
+| 400 `INVALID_ARGUMENT` „No document hash provided“ | Beim Abruf fehlt der Parameter `contentHash` |
 | 404 `NOT_FOUND` | Dokument existiert nicht (mehr) |
 
 #### Prüfen für Fachanwender
@@ -414,7 +415,7 @@ Prozess, Formulare und Skript sind nicht Teil des Repositorys.
 
 ## Verifiziert
 
-Lokal mit `camunda/camunda:8.9.26` als Einzelcontainer (H2, ohne Authentifizierung), denselben
+Lokal mit `camunda/camunda:8.9.26` und `8.9.31` als Einzelcontainer (H2, ohne Authentifizierung), denselben
 `DOCUMENT_*`-Variablen und derselben Multipart-Konfiguration geprüft (2026-12-03):
 
 - Store wird erkannt (Logzeile `LocalStorageDocumentStore - Successfully accessed storage path`),

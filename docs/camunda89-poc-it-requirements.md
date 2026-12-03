@@ -83,7 +83,7 @@ aus diesen Komponenten (Versionen aus `.env`):
 | Optimize | 8.9.6 | Reports & Dashboards (Analytics) |
 | Identity | 8.9.4 | Rollen-/Rechteverwaltung, richtet OIDC-Clients ein |
 | Keycloak | 26.3.2 | Zentrales Login (Single Sign-On, OIDC) |
-| Elasticsearch | 8.19.11 | Datenbasis für Optimize |
+| Elasticsearch | 8.19.23 | Datenbasis für Optimize |
 | Web Modeler | 8.9.4 | Web-UI zum Modellieren von Prozessen (BPMN/DMN) |
 | Console | 8.9.44 | Übersichts-/Management-UI |
 | PostgreSQL (3×) | 15 | Datenbanken für Identity/Keycloak, Camunda-Kerndaten, Web Modeler |
