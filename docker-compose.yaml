@@ -55,6 +55,17 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://camunda-db:5432/camunda
       SPRING_DATASOURCE_USERNAME: camunda
       SPRING_DATASOURCE_PASSWORD: ${CAMUNDA_DB_PASSWORD:?CAMUNDA_DB_PASSWORD is required}
+      # Document store: uploaded files go to the `documents` volume (local
+      # storage). Camunda 8.9 reads the store only from DOCUMENT_* environment
+      # variables (the `camunda.document` YAML block exists from 8.10 on).
+      # Without them it falls back to the in-memory store and loses every
+      # document on restart. Local storage is rated not production-grade by
+      # Camunda (single node, no TTL: files stay until deleted via the API).
+      # Documents are addressed by store id: keep `local` (the <ID> part of
+      # DOCUMENT_STORE_<ID>_*, lowercased) while instances reference it.
+      DOCUMENT_DEFAULT_STORE_ID: local
+      DOCUMENT_STORE_LOCAL_CLASS: io.camunda.document.store.localstorage.LocalStorageDocumentStoreProvider
+      DOCUMENT_STORE_LOCAL_PATH: /usr/local/camunda/documents
       # Resource limits
       ELASTIC_PASSWORD: ${ELASTIC_PASSWORD}
       CAMUNDA_LICENSE_KEY: ${CAMUNDA_LICENSE_KEY:-}
@@ -88,6 +99,11 @@ services:
     volumes:
       - orchestration:/usr/local/camunda/data
       - camunda-data:/usr/local/camunda/camunda-data
+      # Document store (local storage, see the DOCUMENT_* variables in the
+      # environment block above). The image pre-creates this directory
+      # as 1001:0, and a new named volume inherits that ownership, so no init
+      # container is needed. Backed up as documents.tar.gz by scripts/backup.*.
+      - documents:/usr/local/camunda/documents
       - "./.orchestration/application.yaml:/usr/local/camunda/config/application.yaml"
     networks:
       - camunda-platform
@@ -787,6 +803,9 @@ services:
 volumes:
   orchestration:
   camunda-data:
+  # Uploaded documents (forms file picker, Document API). Process variables
+  # only hold references into this volume: losing it breaks those references.
+  documents:
   elastic:
   elastic-backup:
     name: elastic-backup

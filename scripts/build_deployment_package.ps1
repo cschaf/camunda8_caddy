@@ -116,6 +116,7 @@ $Files.AddRange([string[]]@(
     'docs/cluster_upgrade.md'
     'docs/update_guide.md'
     'docs/backup-restore.md'
+    'docs/document-handling.md'
     'docs/stage_comparison.md'
     'docs/agentic-ai.md'
     'docs/monitoring.md'

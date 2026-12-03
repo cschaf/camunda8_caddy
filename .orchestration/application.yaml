@@ -1,6 +1,13 @@
 spring:
   profiles:
     active: "admin,operate,tasklist,broker,consolidated-auth"
+  servlet:
+    multipart:
+      # Upload limits of the REST API: document uploads (forms file picker,
+      # /v2/documents) and deployments. Image default is 10MB for both, which
+      # caps a whole form submit with several files at 10MB. Set in .env.
+      max-file-size: "${UPLOAD_MAX_FILE_SIZE:25MB}"
+      max-request-size: "${UPLOAD_MAX_REQUEST_SIZE:100MB}"
 
 management:
   server:
